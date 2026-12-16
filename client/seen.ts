@@ -1,9 +1,9 @@
 import type { PluginClientContext } from "@getpaseo/plugin/client";
 import { useSyncExternalStore } from "react";
-import { boardSeenMarkRpc, boardSeenReadRpc } from "../shared/seen-rpc";
+import { boardSeenMarkRpc, boardSeenReadRpc, type SeenRecord } from "../shared/seen-rpc";
 
 let context: PluginClientContext | null = null;
-let records: ReadonlyMap<string, number> = new Map();
+let records: ReadonlyMap<string, SeenRecord> = new Map();
 const listeners = new Set<() => void>();
 
 function notify(): void {
@@ -16,33 +16,51 @@ export function startSeenStore(client: PluginClientContext): void {
   void client
     .rpc(boardSeenReadRpc, {})
     .then((result) => {
-      records = new Map(result.records.map((record) => [record.key, record.seenAt]));
+      const merged = new Map<string, SeenRecord>();
+      for (const record of result.records) merged.set(record.key, record);
+      // A mark made before this read resolved is newer than the snapshot.
+      for (const [key, local] of records) {
+        const remote = merged.get(key);
+        if (!remote || local.seenAt > remote.seenAt) merged.set(key, local);
+      }
+      records = merged;
       notify();
     })
     .catch(() => {
-      // An older server without the RPC: the board simply has no seen records.
+      // An older server without the RPC, or a file it cannot read: no marks.
     });
 }
 
-export function seenAtOf(key: string): number | undefined {
+export function seenRecordOf(key: string): SeenRecord | undefined {
   return records.get(key);
 }
 
-export async function markSeen(key: string): Promise<void> {
+/**
+ * Records an occurrence as seen, against the daemon's attention timestamp.
+ * A mark the host did not keep is rolled back, so the card never claims a
+ * state the next launch will not show.
+ */
+export async function markSeen(key: string, attentionAt: number): Promise<void> {
   const seenAt = Date.now();
+  const previous = records.get(key);
   const next = new Map(records);
-  next.set(key, seenAt);
+  next.set(key, { key, seenAt, attentionAt });
   records = next;
   notify();
   if (!context) return;
   try {
-    await context.rpc(boardSeenMarkRpc, { key, seenAt });
+    const result = await context.rpc(boardSeenMarkRpc, { key, seenAt, attentionAt });
+    if (!result.ok) throw new Error(result.error ?? "the host did not keep the mark");
   } catch {
-    // The local record still moves the card; the next launch reads the file back.
+    const rollback = new Map(records);
+    if (previous) rollback.set(key, previous);
+    else rollback.delete(key);
+    records = rollback;
+    notify();
   }
 }
 
-export function useSeenRecords(): ReadonlyMap<string, number> {
+export function useSeenRecords(): ReadonlyMap<string, SeenRecord> {
   return useSyncExternalStore(
     (listener) => {
       listeners.add(listener);

@@ -1,10 +1,11 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { DetailPane } from "./detail";
+import { hostInk, isDarkSurface, useHostColors } from "./host-colors";
 import { markSeen, useSeenRecords } from "./seen";
 import { messages } from "./strings";
-import { groupOf, inWindow, toneOf, type BoardGroup } from "./status";
+import { attentionAtOf, groupOf, inWindow, toneOf, type BoardGroup } from "./status";
 import { useBoardState, type BoardAgent, type BoardHost } from "./store";
 
 const GROUPS: readonly BoardGroup[] = ["unread", "running", "read", "archived"];
@@ -62,10 +63,11 @@ function dotColor(tone: ReturnType<typeof toneOf>, colors: PluginScreenProps["th
   }
 }
 
-function Chip(props: { label: string; active: boolean; colors: PluginScreenProps["theme"]["colors"]; onPress(): void; color?: string; muted?: boolean }) {
+function Chip(props: { label: string; active: boolean; colors: PluginScreenProps["theme"]["colors"]; onPress(): void; color?: string; textColor?: string; muted?: boolean }) {
   return (
     <Pressable
       onPress={props.onPress}
+      accessibilityRole="button"
       style={{
         paddingHorizontal: 10,
         height: 28,
@@ -79,7 +81,7 @@ function Chip(props: { label: string; active: boolean; colors: PluginScreenProps
       }}
     >
       {props.color ? <View style={{ width: 7, height: 7, borderRadius: 4, backgroundColor: props.color }} /> : null}
-      <Text style={{ fontSize: 12, color: props.muted ? props.colors.foregroundMuted : props.colors.foreground }}>{props.label}</Text>
+      <Text style={{ fontSize: 12, color: props.textColor ?? (props.muted ? props.colors.foregroundMuted : props.colors.foreground) }}>{props.label}</Text>
     </Pressable>
   );
 }
@@ -97,19 +99,20 @@ function SectionHeader(props: { label: string; count: number; color: string; col
 function AgentRow(props: {
   entry: BoardAgent;
   hostLabel: string;
-  seenAt?: number;
+  hostInk?: string | null;
+  seen?: import("../shared/seen-rpc").SeenRecord;
   selected: boolean;
   colors: PluginScreenProps["theme"]["colors"];
   locale: string;
   onPress(): void;
-  onOpen(): void;
+  onOpen?: () => void;
 }) {
   const { entry, colors } = props;
-  const tone = toneOf(entry.agent, props.seenAt);
+  const tone = toneOf(entry.agent, props.seen);
   const lastPress = useRef(0);
   const press = () => {
     const now = Date.now();
-    if (now - lastPress.current < 350) {
+    if (props.onOpen && now - lastPress.current < 350) {
       lastPress.current = 0;
       props.onOpen();
       return;
@@ -118,13 +121,16 @@ function AgentRow(props: {
     props.onPress();
   };
   const when = whenText(
-    groupOf(entry.agent, props.seenAt) === "archived" ? (entry.agent.archivedAt ?? entry.agent.updatedAt) : entry.agent.updatedAt,
+    groupOf(entry.agent, props.seen) === "archived" ? (entry.agent.archivedAt ?? entry.agent.updatedAt) : entry.agent.updatedAt,
     props.locale,
   );
+  const metaParts = [entry.agent.provider, entry.projectName, entry.workspaceName].filter(Boolean).join(" · ");
   return (
     <Pressable
       onPress={press}
       onLongPress={props.onOpen}
+      accessibilityRole="button"
+      accessibilityState={{ selected: props.selected }}
       style={{
         paddingHorizontal: 10,
         paddingVertical: 8,
@@ -141,7 +147,8 @@ function AgentRow(props: {
         <Text style={{ color: colors.foregroundMuted, fontSize: 11 }}>{when}</Text>
       </View>
       <Text numberOfLines={1} style={{ color: colors.foregroundMuted, fontSize: 11, paddingLeft: 16 }}>
-        {[entry.agent.provider, entry.projectName, entry.workspaceName, props.hostLabel].filter(Boolean).join(" · ")}
+        {metaParts ? `${metaParts} · ` : null}
+        <Text style={props.hostInk ? { color: props.hostInk } : undefined}>{props.hostLabel}</Text>
       </Text>
     </Pressable>
   );
@@ -151,10 +158,18 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
   const { t, locale } = useTranslation(messages);
   const state = useBoardState();
   const seen = useSeenRecords();
+  const hostColors = useHostColors();
+  const dark = isDarkSurface(theme.colors.surface0);
   const [hostFilter, setHostFilter] = useState<string | null>(null);
   const [windowId, setWindowId] = useState<WindowId>("24h");
   const [query, setQuery] = useState("");
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  // The time window is relative to now: recompute once a minute even with no store update.
+  const [, setMinute] = useState(0);
+  useEffect(() => {
+    const timer = setInterval(() => setMinute((value) => value + 1), 60_000);
+    return () => clearInterval(timer);
+  }, []);
 
   const windowMs = WINDOWS.find((entry) => entry.id === windowId)?.ms ?? null;
   const now = Date.now();
@@ -189,7 +204,7 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
     return map;
     // `now` moves every minute; recomputing on the store's updates is enough for a time window.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filtered, windowMs, seen]);
+  }, [filtered, windowMs, seen, now]);
 
   const selected = useMemo(
     () => state.agents.find((entry) => entry.key === selectedKey) ?? null,
@@ -199,19 +214,25 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
   // Looking at a finished turn is reading it: the board moves it to Read until attention is raised again.
   const select = (entry: BoardAgent) => {
     setSelectedKey(entry.key);
-    if (groupOf(entry.agent, seen.get(entry.key)) === "unread") void markSeen(entry.key);
+    if (groupOf(entry.agent, seen.get(entry.key)) === "unread") void markSeen(entry.key, attentionAtOf(entry.agent));
   };
-  const openNative = (entry: BoardAgent) => {
-    navigation?.openAgent({ agentId: entry.agent.id, serverId: entry.serverId });
-  };
+  const openNative = typeof navigation?.openAgent === "function"
+    ? (entry: BoardAgent) => {
+        if (groupOf(entry.agent, seen.get(entry.key)) === "unread") void markSeen(entry.key, attentionAtOf(entry.agent));
+        navigation.openAgent({ agentId: entry.agent.id, serverId: entry.serverId });
+      }
+    : undefined;
 
   const detail = selected ? (
     <DetailPane
+      key={selected.key}
       theme={theme}
       layout={layout}
       host={{ serverId: selected.serverId, label: hostLabels.get(selected.serverId) ?? selected.serverId, status: "online" } as BoardHost}
       agent={selected.agent}
-      onOpen={() => openNative(selected)}
+      hostInk={hostInk(hostColors, selected.serverId, dark)}
+      seen={seen.get(selected.key)}
+      onOpen={openNative ? () => openNative(selected) : undefined}
       onBack={layout.compact ? () => setSelectedKey(null) : undefined}
     />
   ) : null;
@@ -251,7 +272,8 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
             colors={theme.colors}
             active={hostFilter === host.serverId}
             muted={host.status !== "online"}
-            color={host.status === "online" ? theme.colors.statusSuccess : theme.colors.foregroundMuted}
+            color={host.status === "online" ? (hostInk(hostColors, host.serverId, dark) ?? theme.colors.statusSuccess) : theme.colors.foregroundMuted}
+            textColor={hostInk(hostColors, host.serverId, dark) ?? undefined}
             onPress={() => setHostFilter(host.serverId)}
           />
         ))}
@@ -269,9 +291,10 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
     </View>
   );
 
+  const rendered = GROUPS.some((group) => (grouped.get(group) ?? []).length > 0);
   const list = (
     <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 4 }}>
-      {filtered.length === 0 ? (
+      {!rendered ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, padding: 16 }}>{state.loading ? "…" : t("noAgents")}</Text>
       ) : (
         GROUPS.map((group) => {
@@ -290,11 +313,13 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
                   key={entry.key}
                   entry={entry}
                   hostLabel={hostLabels.get(entry.serverId) ?? entry.serverId}
+                  hostInk={hostInk(hostColors, entry.serverId, dark)}
+                  seen={seen.get(entry.key)}
                   selected={entry.key === selectedKey}
                   colors={theme.colors}
                   locale={locale}
                   onPress={() => select(entry)}
-                  onOpen={() => openNative(entry)}
+                  onOpen={openNative ? () => openNative(entry) : undefined}
                 />
               ))}
             </View>

@@ -73,6 +73,8 @@ class BoardStore {
   private hostSignature = "";
   private generations = new Map<string, number>();
   private paging = new Map<string, number>();
+  /** Agents a subscription removed since its last snapshot: a later page must not bring them back. */
+  private removed = new Map<string, Set<string>>();
   private error: string | null = null;
 
   getState = (): BoardState => this.state;
@@ -97,13 +99,36 @@ class BoardStore {
       const host = next.find((candidate) => candidate.serverId === serverId);
       if (!host || host.status !== "online") {
         this.subscriptions.delete(serverId);
+        this.invalidate(serverId);
         void subscription.release().catch(() => {});
+      }
+    }
+    // A host no longer configured keeps no list, subscription or in-flight page.
+    const configured = new Set(next.map((host) => host.serverId));
+    for (const serverId of [...this.lists.keys()]) {
+      if (!configured.has(serverId)) {
+        this.lists.delete(serverId);
+        this.removed.delete(serverId);
+        this.invalidate(serverId);
       }
     }
     for (const host of next) {
       if (host.status === "online" && !this.subscriptions.has(host.serverId)) void this.openHost(host);
     }
     this.republish(next);
+  }
+
+  /** Bumps the host's generation and paging ticket: in-flight work from before is stale. */
+  private invalidate(serverId: string): void {
+    this.generations.set(serverId, (this.generations.get(serverId) ?? 0) + 1);
+    this.paging.set(serverId, (this.paging.get(serverId) ?? 0) + 1);
+    this.removed.delete(serverId);
+  }
+
+  /** The screen cannot be fed at all: say so instead of loading forever. */
+  markUnsupported(message: string): void {
+    this.error = message;
+    this.emit({ loading: false, error: message });
   }
 
   private republish(hosts: BoardHost[] = this.state.hosts): void {
@@ -156,14 +181,25 @@ class BoardStore {
           this.applyUpdate(host.serverId, message);
         },
         error: () => {
-          // The host dropped: keep what was read and let the host list say so.
+          // The host dropped: keep what was read, stop feeding it, and try again shortly.
+          if (stale()) return;
+          const target = this.state.hosts.find((candidate) => candidate.serverId === host.serverId);
+          if (!target) return;
+          this.subscriptions.delete(target.serverId);
+          this.invalidate(target.serverId);
+          this.republish();
+          setTimeout(() => {
+            const current = this.state.hosts.find((candidate) => candidate.serverId === target.serverId);
+            if (current?.status === "online" && !this.subscriptions.has(target.serverId)) void this.openHost(current);
+          }, 3_000);
         },
       });
       this.republish();
     } catch (error) {
       if (stale()) return;
       this.error = errorText(error);
-      this.lists.delete(host.serverId);
+      // Keep the host loaded with an empty list: dropping it would leave the board loading forever.
+      this.lists.set(host.serverId, new Map());
       this.republish();
     }
   }
@@ -176,7 +212,9 @@ class BoardStore {
     payload: ListPayload,
   ): void {
     const map = new Map<string, BoardAgent>();
-    this.ingest(serverId, map, payload.entries ?? []);
+    this.paging.set(serverId, (this.paging.get(serverId) ?? 0) + 1);
+    this.removed.delete(serverId);
+    this.ingest(serverId, map, payload.entries ?? [], false);
     this.lists.set(serverId, map);
     this.republish();
     const cursor = payload.pageInfo?.nextCursor;
@@ -190,6 +228,7 @@ class BoardStore {
     filter: { includeArchived: boolean; includeBackground: boolean },
     cursor: string,
     page: number,
+    retries = 1,
   ): Promise<void> {
     const ticket = (this.paging.get(serverId) ?? 0) + 1;
     this.paging.set(serverId, ticket);
@@ -201,20 +240,28 @@ class BoardStore {
       })) as unknown as ListPayload;
       if (stale()) return;
       const map = this.lists.get(serverId) ?? new Map<string, BoardAgent>();
-      this.ingest(serverId, map, payload.entries ?? []);
+      this.ingest(serverId, map, payload.entries ?? [], true);
       this.lists.set(serverId, map);
       this.republish();
       const next = payload.pageInfo?.nextCursor;
       if (next && page < MAX_PAGES) void this.pageMore(serverId, paseo, generation, filter, next, page + 1);
     } catch {
-      // A failed page leaves the first page; the next snapshot pages again.
+      if (stale() || retries <= 0) return;
+      setTimeout(() => {
+        if (!stale()) void this.pageMore(serverId, paseo, generation, filter, cursor, page, retries - 1);
+      }, 3_000);
     }
   }
 
-  private ingest(serverId: string, map: Map<string, BoardAgent>, entries: readonly ListEntry[]): void {
+  private ingest(serverId: string, map: Map<string, BoardAgent>, entries: readonly ListEntry[], keepExisting: boolean): void {
+    const removed = keepExisting ? this.removed.get(serverId) : undefined;
     for (const entry of entries) {
       if (!entry?.agent) continue;
       const id = entry.agent.id;
+      // A page fetched while updates arrived must not resurrect what was removed, nor
+      // overwrite a newer upsert with the older snapshot it was fetched from.
+      if (removed?.has(id)) continue;
+      if (keepExisting && map.has(id)) continue;
       if (!isTopLevel(entry.agent)) {
         map.delete(id);
         continue;
@@ -242,15 +289,20 @@ class BoardStore {
         return;
       }
       const previous = map.get(agent.id);
+      const project = payload.project;
       map.set(agent.id, {
         key: `${serverId}/${agent.id}`,
         serverId,
         agent,
-        projectName: payload.project?.projectName ?? previous?.projectName ?? null,
-        workspaceName: payload.project?.workspaceName ?? previous?.workspaceName ?? null,
+        // An explicit null clears the project; an omitted one keeps what was known.
+        projectName: project === null ? null : (project?.projectName ?? previous?.projectName ?? null),
+        workspaceName: project === null ? null : (project?.workspaceName ?? previous?.workspaceName ?? null),
       });
       this.republish();
     } else if (payload.kind === "remove" && payload.agentId) {
+      const gone = this.removed.get(serverId) ?? new Set<string>();
+      gone.add(payload.agentId);
+      this.removed.set(serverId, gone);
       if (map.delete(payload.agentId)) this.republish();
     }
   }
@@ -263,9 +315,13 @@ export function useBoardState(): BoardState {
   const hosts = use ? use() : [];
   const signature = hosts.map((host) => `${host.serverId}:${host.status}:${host.label}`).join("|");
   useEffect(() => {
+    if (!use) {
+      boardStore.markUnsupported("This Paseo version cannot lend its host list to a plugin.");
+      return;
+    }
     boardStore.syncHosts(hosts);
     // `signature` is the host list's content; the array identity changes every render.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [signature]);
+  }, [signature, use]);
   return useSyncExternalStore(boardStore.subscribe, boardStore.getState);
 }

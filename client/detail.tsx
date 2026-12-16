@@ -2,7 +2,7 @@ import type { PaseoAgent } from "@getpaseo/client";
 import { getPaseoClient, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import { useEffect, useRef, useState } from "react";
-import { ActivityIndicator, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { ActivityIndicator, KeyboardAvoidingView, Platform, Pressable, ScrollView, Text, TextInput, View } from "react-native";
 import { messages } from "./strings";
 import { groupOf, toneOf } from "./status";
 import type { BoardHost } from "./store";
@@ -32,18 +32,23 @@ function lastExchange(items: readonly TimelineItem[]): { prompt: string | null; 
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  if (error instanceof Error) return error.message || String(error);
+  return String(error);
 }
 
 export interface DetailPaneProps extends Pick<PluginScreenProps, "theme" | "layout"> {
   host: BoardHost;
   agent: PaseoAgent;
+  /** The host's colour as Paseo draws it, null where it has none. */
+  hostInk?: string | null;
+  /** This board's mark for the agent, so the dot matches its row. */
+  seen?: import("../shared/seen-rpc").SeenRecord;
   onBack?: () => void;
   /** Opens the agent's own Paseo tab; absent on a host without client navigation. */
   onOpen?: () => void;
 }
 
-export function DetailPane({ theme, layout, host, agent, onBack, onOpen }: DetailPaneProps) {
+export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, onOpen }: DetailPaneProps) {
   const { t } = useTranslation(messages);
   const [view, setView] = useState<{ loading: boolean; error: string | null; prompt: string | null; reply: string | null }>({
     loading: true,
@@ -85,28 +90,30 @@ export function DetailPane({ theme, layout, host, agent, onBack, onOpen }: Detai
     return () => {
       alive = false;
     };
-  }, [host.serverId, agent.id, agent.lastUserMessageAt, agent.attentionTimestamp, reload]);
+  }, [host.serverId, agent.id, agent.lastUserMessageAt, agent.attentionTimestamp, agent.status, agent.updatedAt, reload]);
 
   const send = async () => {
     const text = draft.trim();
     if (text.length === 0 || sending) return;
     setSending(true);
     setSendError(null);
+    // Clear now so text typed while the send is in flight is not wiped when it resolves.
+    setDraft("");
     try {
       const paseo = getPaseoClient(host.serverId);
       await paseo.agents.ref(agent.id).send(text);
-      setDraft("");
       setReload((value) => value + 1);
       // The first assistant rows may not have landed yet; look again shortly after.
       for (const delay of [1200, 4000]) timers.current.push(setTimeout(() => setReload((value) => value + 1), delay));
     } catch (error) {
       setSendError(errorText(error));
+      setDraft((current) => (current.length > 0 ? `${text}\n${current}` : text));
     } finally {
       setSending(false);
     }
   };
 
-  const tone = toneOf(agent);
+  const tone = toneOf(agent, seen);
   const dotColor =
     tone === "danger" ? theme.colors.statusDanger
     : tone === "warning" ? theme.colors.statusWarning
@@ -115,11 +122,12 @@ export function DetailPane({ theme, layout, host, agent, onBack, onOpen }: Detai
     : theme.colors.foregroundMuted;
 
   return (
+    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
     <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View style={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: theme.colors.border, gap: 6 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           {onBack ? (
-            <Pressable onPress={onBack} hitSlop={8} style={{ paddingVertical: 4, paddingRight: 4 }}>
+            <Pressable onPress={onBack} hitSlop={8} accessibilityRole="button" style={{ paddingVertical: 4, paddingRight: 4 }}>
               <Text style={{ color: theme.colors.accent, fontSize: 13 }}>{t("back")}</Text>
             </Pressable>
           ) : null}
@@ -127,9 +135,9 @@ export function DetailPane({ theme, layout, host, agent, onBack, onOpen }: Detai
           <Text numberOfLines={1} style={{ flex: 1, color: theme.colors.foreground, fontSize: 15, fontWeight: "600" }}>
             {agent.title ?? agent.id}
           </Text>
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{host.label}</Text>
+          <Text style={{ color: hostInk ?? theme.colors.foregroundMuted, fontSize: 11 }}>{host.label}</Text>
           {onOpen ? (
-            <Pressable onPress={onOpen} hitSlop={8} style={{ paddingVertical: 4, paddingLeft: 6 }}>
+            <Pressable onPress={onOpen} hitSlop={8} accessibilityRole="button" style={{ paddingVertical: 4, paddingLeft: 6 }}>
               <Text style={{ color: theme.colors.accent, fontSize: 13 }}>{t("open")}</Text>
             </Pressable>
           ) : null}
@@ -194,6 +202,7 @@ export function DetailPane({ theme, layout, host, agent, onBack, onOpen }: Detai
           <Pressable
             onPress={() => void send()}
             disabled={sending || draft.trim().length === 0}
+            accessibilityRole="button"
             style={{
               paddingHorizontal: 14,
               height: 40,
@@ -210,5 +219,6 @@ export function DetailPane({ theme, layout, host, agent, onBack, onOpen }: Detai
         </View>
       </View>
     </View>
+    </KeyboardAvoidingView>
   );
 }

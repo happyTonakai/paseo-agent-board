@@ -12,9 +12,10 @@ function agentIdOf(key: string): string | null {
 export default function contribute(server: PluginServerContext) {
   const seen = createSeenStore();
   server.handle(boardSeenReadRpc, async () => ({ records: await seen.list() }));
-  server.handle(boardSeenMarkRpc, async ({ key, seenAt }) => {
+  server.handle(boardSeenMarkRpc, async (input) => {
+    const { key, seenAt, attentionAt } = input;
     try {
-      await seen.mark(key, seenAt);
+      await seen.mark({ key, seenAt, attentionAt });
     } catch (error) {
       return { ok: false, error: error instanceof Error ? error.message : String(error) };
     }

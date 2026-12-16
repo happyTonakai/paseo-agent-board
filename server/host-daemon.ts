@@ -35,6 +35,16 @@ function socketTarget(listen: string): { url: string; socketPath?: string } | nu
   return null;
 }
 
+/** A host with no daemon is not asked again for a few seconds, and said so at most every five minutes. */
+let unavailableUntil = 0;
+let lastNote = 0;
+function noteFailure(message: string): void {
+  const now = Date.now();
+  if (now - lastNote < 300_000) return;
+  lastNote = now;
+  console.warn(`[agent-board] ${message}`);
+}
+
 /**
  * A short-lived client of this host's daemon, built from the host's own
  * packages so it speaks the daemon's protocol version. The plugin process runs
@@ -43,8 +53,13 @@ function socketTarget(listen: string): { url: string; socketPath?: string } | nu
  * finds them. Null where any of it is missing.
  */
 export async function connectLocalDaemon(clientId = "cid_agent_board"): Promise<LocalDaemon | null> {
+  if (Date.now() < unavailableUntil) return null;
   const entry = process.argv[1];
-  if (!entry) return null;
+  if (!entry) {
+    unavailableUntil = Date.now() + 5_000;
+    noteFailure("cannot find this plugin's process entry; Paseo's own tab will not follow");
+    return null;
+  }
   try {
     const require = createRequire(entry);
     const load = (id: string) => import(pathToFileURL(require.resolve(id)).href);
@@ -64,7 +79,7 @@ export async function connectLocalDaemon(clientId = "cid_agent_board"): Promise<
       clientId,
       clientType: "cli",
       localCredential: () => control.readLocalCredentialForTarget(home, listen) ?? undefined,
-      connectTimeoutMs: 10_000,
+      connectTimeoutMs: 3_000,
       webSocketFactory: (url: string, config?: { headers?: Record<string, string>; protocols?: string | string[] }) =>
         new WebSocket(url, config?.protocols, {
           headers: config?.headers,
@@ -76,27 +91,32 @@ export async function connectLocalDaemon(clientId = "cid_agent_board"): Promise<
       await client.connect();
     } catch {
       await client.close().catch(() => {});
+      unavailableUntil = Date.now() + 5_000;
+      noteFailure("cannot reach this host's daemon; Paseo's own tab will not follow");
       return null;
     }
+    unavailableUntil = 0;
     return client;
   } catch {
+    unavailableUntil = Date.now() + 5_000;
+    noteFailure("cannot build a client of this host's daemon; Paseo's own tab will not follow");
     return null;
   }
 }
 
 /**
- * Clears this host's daemon attention for an agent it knows, so Paseo's own tab
- * follows the board. A remote agent id, or a daemon without the call, is left
- * alone: the board's own record still moves the card.
+ * Clears this host's daemon attention, so Paseo's own tab follows the board.
+ * A remote agent id, or a daemon without the call, is refused and ignored: the
+ * board's own record still moves the card. No fetch first: it would double the
+ * window in which attention raised after the click is cleared away.
  */
 export async function clearLocalAttention(agentId: string): Promise<void> {
   const daemon = await connectLocalDaemon();
   if (!daemon) return;
   try {
-    const agent = await daemon.fetchAgent(agentId).catch(() => null);
-    if (agent) await daemon.clearAgentAttention([agentId]);
+    await daemon.clearAgentAttention([agentId]);
   } catch {
-    // Nothing to do: the board's record is the one that moves the card.
+    // A remote id, or a daemon that will not clear it.
   } finally {
     await daemon.close().catch(() => {});
   }
