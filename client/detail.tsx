@@ -34,6 +34,9 @@ const OLDER_LIMIT = 120;
 const MAX_BODY_CHARS = 6000;
 /** Paseo's own reading column (its `DEFAULT_CONTENT_MAX_WIDTH`), centred in a wide pane. */
 const CONTENT_MAX_WIDTH = 820;
+/** The reply box grows to ten lines, then scrolls: ~17px a line plus 16px of vertical padding. */
+const INPUT_MIN_HEIGHT = 40;
+const INPUT_MAX_HEIGHT = 10 * 17 + 16;
 
 /** Drafts outlive the pane: switching agents and back keeps what was typed. */
 const drafts = new Map<string, string>();
@@ -139,6 +142,29 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
   const [view, setView] = useState<DetailView>({ loading: true, loadingOlder: false, error: null, entries: [], hasOlder: false });
   const draftId = draftKey(host.serverId, agent.id);
   const [draft, setDraftState] = useState(() => drafts.get(draftId) ?? "");
+  const [inputHeight, setInputHeight] = useState(INPUT_MIN_HEIGHT);
+  const inputRef = useRef<TextInput | null>(null);
+
+  // Grow the reply box with its content. The web measures in an animation frame, never from a
+  // content-size callback during commit: a layout feedback there loops and React aborts the screen.
+  const resizeInput = useCallback(() => {
+    const node = inputRef.current as unknown as { style?: { height: string }; scrollHeight?: number } | null;
+    if (!node?.style || typeof node.scrollHeight !== "number") return;
+    const previous = node.style.height;
+    node.style.height = "auto";
+    const measured = node.scrollHeight;
+    node.style.height = previous;
+    const next = Math.min(INPUT_MAX_HEIGHT, Math.max(INPUT_MIN_HEIGHT, Math.ceil(measured)));
+    setInputHeight((current) => (current === next ? current : next));
+  }, []);
+
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    requestAnimationFrame(resizeInput);
+    const onResize = () => requestAnimationFrame(resizeInput);
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [draftId, resizeInput]);
   const [models, setModels] = useState<ModelChoice[]>([]);
   const [choicesOpen, setChoicesOpen] = useState<"model" | "thinking" | null>(null);
   const [sending, setSending] = useState(false);
@@ -155,8 +181,9 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
       setDraftState(text);
       if (text.length > 0) drafts.set(draftId, text);
       else drafts.delete(draftId);
+      if (Platform.OS === "web") requestAnimationFrame(resizeInput);
     },
-    [draftId],
+    [draftId, resizeInput],
   );
 
   const scrollToEnd = useCallback(() => {
@@ -675,8 +702,20 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
         </View>
         <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
           <TextInput
+            ref={inputRef}
             value={draft}
             onChangeText={changeDraft}
+            onContentSizeChange={
+              Platform.OS === "web"
+                ? undefined
+                : (event) => {
+                    const next = Math.min(
+                      INPUT_MAX_HEIGHT,
+                      Math.max(INPUT_MIN_HEIGHT, Math.ceil(event.nativeEvent.contentSize.height)),
+                    );
+                    setInputHeight((current) => (current === next ? current : next));
+                  }
+            }
             onKeyPress={(event) => {
               // On the web, Enter sends and Shift+Enter breaks the line, as in Paseo's own composer.
               if (Platform.OS !== "web") return;
@@ -690,8 +729,9 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
             multiline
             style={{
               flex: 1,
-              minHeight: 40,
-              maxHeight: 120,
+              height: inputHeight,
+              minHeight: INPUT_MIN_HEIGHT,
+              maxHeight: INPUT_MAX_HEIGHT,
               borderWidth: 1,
               borderColor: theme.colors.border,
               borderRadius: 8,
