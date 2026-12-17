@@ -293,7 +293,7 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
 
   const rendered = GROUPS.some((group) => (grouped.get(group) ?? []).length > 0);
   const list = (
-    <ScrollView style={{ flex: 1 }} contentContainerStyle={{ padding: 10, gap: 4 }}>
+    <ScrollView style={{ width: "28%", minWidth: 180, maxWidth: 320 }} contentContainerStyle={{ padding: 10, gap: 4 }}>
       {!rendered ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, padding: 16 }}>{state.loading ? "…" : t("noAgents")}</Text>
       ) : (
@@ -340,7 +340,7 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
       <View style={{ flex: 1, flexDirection: "row" }}>
         {list}
         {!layout.compact ? (
-          <View style={{ flex: 1.3, borderLeftWidth: 1, borderLeftColor: theme.colors.border }}>
+          <View style={{ flex: 1, borderLeftWidth: 1, borderLeftColor: theme.colors.border }}>
             {detail ?? (
               <View style={{ flex: 1, alignItems: "center", justifyContent: "center", padding: 24 }}>
                 <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{t("selectAgent")}</Text>
