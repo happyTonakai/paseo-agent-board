@@ -1,4 +1,4 @@
-import type { PaseoAgent } from "@getpaseo/client";
+import type { AgentSnapshotPayload as PaseoAgent } from "@getpaseo/protocol/messages";
 import type { SeenRecord } from "../shared/seen-rpc";
 
 export type BoardGroup = "unread" | "running" | "read" | "archived";

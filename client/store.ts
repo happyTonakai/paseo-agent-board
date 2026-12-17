@@ -1,4 +1,4 @@
-import type { PaseoAgent } from "@getpaseo/client";
+import type { AgentSnapshotPayload as PaseoAgent } from "@getpaseo/protocol/messages";
 import { getPaseoClient as borrowPaseoClient, useHosts as useConfiguredHosts, type PluginHostSummary } from "@getpaseo/plugin/client";
 import { useEffect, useSyncExternalStore } from "react";
 import { isTopLevel } from "./status";

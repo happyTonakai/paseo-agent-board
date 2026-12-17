@@ -1,4 +1,4 @@
-import type { PaseoAgent } from "@getpaseo/client";
+import type { AgentSnapshotPayload as PaseoAgent } from "@getpaseo/protocol/messages";
 import { getPaseoClient, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Markdown } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
