@@ -615,6 +615,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
       ) : null}
 
       <View style={{ borderTopWidth: 1, borderTopColor: theme.colors.border, padding: 12, gap: 8 }}>
+        <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH, alignSelf: "center", gap: 8 }}>
         {sendError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{sendError}</Text> : null}
         <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
           <View nativeID="agent-board-picker-model" style={{ position: "relative" }}>
@@ -702,6 +703,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
               {sending ? t("sending") : t("send")}
             </Text>
           </Pressable>
+        </View>
         </View>
       </View>
     </View>
