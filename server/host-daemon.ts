@@ -7,6 +7,8 @@ const HOST_MODULES = ["@getpaseo/client/internal/daemon-client", "@getpaseo/serv
 export interface LocalDaemon {
   fetchAgent(agentId: string): Promise<unknown | null>;
   clearAgentAttention(agentId: string | string[]): Promise<void>;
+  setAgentModel(agentId: string, modelId: string): Promise<void>;
+  setAgentThinkingOption(agentId: string, thinkingOptionId: string): Promise<unknown>;
   close(): Promise<void>;
 }
 

@@ -14,7 +14,9 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
+import { agentSetModelRpc, agentSetThinkingRpc } from "../shared/agent-rpc";
 import type { SeenRecord } from "../shared/seen-rpc";
+import { pluginClient } from "./client-context";
 import { messages } from "./strings";
 import { toneOf } from "./status";
 import type { BoardHost } from "./store";
@@ -30,6 +32,27 @@ interface TimelineEntry {
 const TAIL_LIMIT = 120;
 const OLDER_LIMIT = 120;
 const MAX_BODY_CHARS = 6000;
+/** Paseo's own reading column (its `DEFAULT_CONTENT_MAX_WIDTH`), centred in a wide pane. */
+const CONTENT_MAX_WIDTH = 820;
+
+/** Drafts outlive the pane: switching agents and back keeps what was typed. */
+const drafts = new Map<string, string>();
+function draftKey(serverId: string, agentId: string): string {
+  return `${serverId}/${agentId}`;
+}
+
+interface ModelChoice {
+  id: string;
+  label: string;
+  thinkingOptions: { id: string; label: string }[];
+  contextWindowMaxTokens?: number;
+}
+
+function formatTokens(value: number | null): string {
+  if (value === null) return "—";
+  if (value >= 1000) return `${Math.round(value / 1000)}k`;
+  return String(value);
+}
 
 type TimelineCursor = { epoch: string; seq: number };
 
@@ -107,12 +130,17 @@ export interface DetailPaneProps extends Pick<PluginScreenProps, "theme" | "layo
   onBack?: () => void;
   /** Opens the agent's own Paseo tab; absent on a host without client navigation. */
   onOpen?: () => void;
+  /** True when this agent lives on the host that shows the board: only that daemon can change its model. */
+  localHost?: boolean;
 }
 
-export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, onOpen }: DetailPaneProps) {
+export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, onOpen, localHost }: DetailPaneProps) {
   const { t } = useTranslation(messages);
   const [view, setView] = useState<DetailView>({ loading: true, loadingOlder: false, error: null, entries: [], hasOlder: false });
-  const [draft, setDraft] = useState("");
+  const draftId = draftKey(host.serverId, agent.id);
+  const [draft, setDraftState] = useState(() => drafts.get(draftId) ?? "");
+  const [models, setModels] = useState<ModelChoice[]>([]);
+  const [choicesOpen, setChoicesOpen] = useState<"model" | "thinking" | null>(null);
   const [sending, setSending] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
@@ -121,6 +149,15 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
   const scrollRef = useRef<ScrollView | null>(null);
   const atBottomRef = useRef(true);
   const timers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
+
+  const changeDraft = useCallback(
+    (text: string) => {
+      setDraftState(text);
+      if (text.length > 0) drafts.set(draftId, text);
+      else drafts.delete(draftId);
+    },
+    [draftId],
+  );
 
   const scrollToEnd = useCallback(() => {
     setTimeout(() => scrollRef.current?.scrollToEnd({ animated: false }), 0);
@@ -133,6 +170,51 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
       list.length = 0;
     };
   }, []);
+
+  // A press anywhere else closes an open picker. On the web a document listener keeps the tap
+  // working underneath; on native a transparent catcher sits behind the menu.
+  useEffect(() => {
+    if (!choicesOpen || Platform.OS !== "web") return;
+    const onPointerDown = (event: Event) => {
+      const target = event.target as { closest?: (selector: string) => unknown } | null;
+      if (target?.closest?.('[id^="agent-board-picker"]')) return;
+      setChoicesOpen(null);
+    };
+    document.addEventListener("pointerdown", onPointerDown, true);
+    return () => document.removeEventListener("pointerdown", onPointerDown, true);
+  }, [choicesOpen]);
+
+  // The provider's model list, for the model and thinking controls.
+  useEffect(() => {
+    let alive = true;
+    setModels([]);
+    setChoicesOpen(null);
+    const load = async () => {
+      try {
+        const paseo = getPaseoClient(host.serverId);
+        // A provider like "pi" with a routed model keeps both in the string; the adapter is its first segment.
+        const adapter = agent.provider.split("/")[0] ?? agent.provider;
+        const result = await paseo.providers.listModels(adapter);
+        if (!alive) return;
+        setModels(
+          (result.models ?? [])
+            .filter((model) => model.isSelectable !== false && typeof model.id === "string")
+            .map((model) => ({
+              id: model.id,
+              label: model.label || model.id,
+              thinkingOptions: (model.thinkingOptions ?? []).map((option) => ({ id: option.id, label: option.label || option.id })),
+              contextWindowMaxTokens: model.contextWindowMaxTokens,
+            })),
+        );
+      } catch {
+        if (alive) setModels([]);
+      }
+    };
+    void load();
+    return () => {
+      alive = false;
+    };
+  }, [host.serverId, agent.provider]);
 
   // The whole stream, as Paseo's own panel reads it: the tail once, then follow it.
   useEffect(() => {
@@ -234,7 +316,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
     setSending(true);
     setSendError(null);
     // Clear now so text typed while the send is in flight is not wiped when it resolves.
-    setDraft("");
+    changeDraft("");
     try {
       const paseo = getPaseoClient(host.serverId);
       await paseo.agents.ref(agent.id).send(text);
@@ -262,10 +344,30 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
       }
     } catch (error) {
       setSendError(errorText(error));
-      setDraft((current) => (current.length > 0 ? `${text}\n${current}` : text));
+      setDraftState((current) => {
+        const next = current.length > 0 ? `${text}\n${current}` : text;
+        drafts.set(draftId, next);
+        return next;
+      });
     } finally {
       setSending(false);
     }
+  };
+
+  const changeModel = async (modelId: string) => {
+    setChoicesOpen(null);
+    const client = pluginClient();
+    if (!localHost || !client) return;
+    const result = await client.rpc(agentSetModelRpc, { agentId: agent.id, modelId });
+    if (!result.ok) setSendError(result.error ?? "Could not change the model.");
+  };
+
+  const changeThinking = async (thinkingOptionId: string) => {
+    setChoicesOpen(null);
+    const client = pluginClient();
+    if (!localHost || !client) return;
+    const result = await client.rpc(agentSetThinkingRpc, { agentId: agent.id, thinkingOptionId });
+    if (!result.ok) setSendError(result.error ?? "Could not change the thinking level.");
   };
 
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
@@ -281,6 +383,53 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
       return next;
     });
   };
+
+  const modelId = agent.runtimeInfo?.model ?? agent.model ?? null;
+  const modelDef = models.find((model) => model.id === modelId) ?? null;
+  const thinkingId = agent.runtimeInfo?.thinkingOptionId ?? agent.effectiveThinkingOptionId ?? agent.thinkingOptionId ?? null;
+  const thinkingOptions = modelDef?.thinkingOptions ?? [];
+  const usedTokens = agent.lastUsage?.contextWindowUsedTokens ?? null;
+  const maxTokens = agent.lastUsage?.contextWindowMaxTokens ?? modelDef?.contextWindowMaxTokens ?? null;
+  const contextPercent = usedTokens !== null && maxTokens !== null && maxTokens > 0
+    ? Math.min(100, Math.round((usedTokens / maxTokens) * 100))
+    : null;
+  const renderPopover = (
+    options: readonly { id: string; label: string }[],
+    selectedId: string | null,
+    onSelect: (id: string) => void,
+  ) => (
+    <View
+      nativeID="agent-board-picker-popover"
+      style={{
+        position: "absolute",
+        bottom: "100%",
+        left: 0,
+        marginBottom: 6,
+        width: 260,
+        maxHeight: 260,
+        borderWidth: 1,
+        borderColor: theme.colors.border,
+        borderRadius: 10,
+        backgroundColor: theme.colors.surface1,
+        paddingVertical: 4,
+        zIndex: 20,
+        elevation: 20,
+      }}
+    >
+      <ScrollView keyboardShouldPersistTaps="handled">
+        {options.map((option) => (
+          <Pressable
+            key={option.id}
+            onPress={() => onSelect(option.id)}
+            accessibilityRole="button"
+            style={{ paddingHorizontal: 12, paddingVertical: 8, backgroundColor: option.id === selectedId ? theme.colors.surface2 : "transparent" }}
+          >
+            <Text style={{ color: theme.colors.foreground, fontSize: 12 }}>{option.label}</Text>
+          </Pressable>
+        ))}
+      </ScrollView>
+    </View>
+  );
 
   const tone = toneOf(agent, seen);
   const dotColor =
@@ -299,8 +448,8 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
         const text = typeof item.text === "string" ? item.text : "";
         return (
           <View key={key} style={{ alignItems: "flex-end" }}>
-            <View style={{ maxWidth: "85%", backgroundColor: theme.colors.accent, borderRadius: 10, paddingHorizontal: 12, paddingVertical: 8 }}>
-              <Text selectable style={{ color: theme.colors.accentForeground, fontSize: 13, lineHeight: 19 }}>{text}</Text>
+            <View style={{ maxWidth: "85%", backgroundColor: theme.colors.surface2, borderRadius: 14, borderTopRightRadius: 4, paddingHorizontal: 14, paddingVertical: 10 }}>
+              <Text selectable style={{ color: theme.colors.foreground, fontSize: 15, lineHeight: 21 }}>{text}</Text>
             </View>
           </View>
         );
@@ -427,7 +576,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
       <ScrollView
         ref={scrollRef}
         style={{ flex: 1 }}
-        contentContainerStyle={{ padding: 16, gap: 12 }}
+        contentContainerStyle={{ padding: 16 }}
         onScroll={onScroll}
         onContentSizeChange={() => {
           // Content settles after Markdown lays out: stay at the newest message while following it.
@@ -435,32 +584,82 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
         }}
         scrollEventThrottle={100}
       >
-        {view.hasOlder ? (
-          <Pressable onPress={() => void loadOlder()} accessibilityRole="button" style={{ alignItems: "center", paddingVertical: 6 }}>
-            <Text style={{ color: theme.colors.accent, fontSize: 12 }}>{view.loadingOlder ? "…" : t("loadEarlier")}</Text>
-          </Pressable>
-        ) : null}
+        <View style={{ width: "100%", maxWidth: CONTENT_MAX_WIDTH, alignSelf: "center", gap: 12 }}>
+          {view.hasOlder ? (
+            <Pressable onPress={() => void loadOlder()} accessibilityRole="button" style={{ alignItems: "center", paddingVertical: 6 }}>
+              <Text style={{ color: theme.colors.accent, fontSize: 12 }}>{view.loadingOlder ? "…" : t("loadEarlier")}</Text>
+            </Pressable>
+          ) : null}
 
-        {view.error ? (
-          <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{t("loadError")}: {view.error}</Text>
-        ) : null}
-        {view.loading ? (
-          <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 12 }}>
-            <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
-          </View>
-        ) : view.entries.length === 0 ? (
-          <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{t("noMessages")}</Text>
-        ) : (
-          view.entries.map(renderEntry)
-        )}
+          {view.error ? (
+            <Text style={{ color: theme.colors.statusDanger, fontSize: 13 }}>{t("loadError")}: {view.error}</Text>
+          ) : null}
+          {view.loading ? (
+            <View style={{ flexDirection: "row", alignItems: "center", gap: 8, paddingVertical: 12 }}>
+              <ActivityIndicator size="small" color={theme.colors.foregroundMuted} />
+            </View>
+          ) : view.entries.length === 0 ? (
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{t("noMessages")}</Text>
+          ) : (
+            view.entries.map(renderEntry)
+          )}
+        </View>
       </ScrollView>
+
+      {choicesOpen && Platform.OS !== "web" ? (
+        <Pressable
+          onPress={() => setChoicesOpen(null)}
+          accessibilityRole="button"
+          style={{ position: "absolute", top: 0, left: 0, right: 0, bottom: 0, zIndex: 19 }}
+        />
+      ) : null}
 
       <View style={{ borderTopWidth: 1, borderTopColor: theme.colors.border, padding: 12, gap: 8 }}>
         {sendError ? <Text style={{ color: theme.colors.statusDanger, fontSize: 12 }}>{sendError}</Text> : null}
+        <View style={{ flexDirection: "row", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          <View nativeID="agent-board-picker-model" style={{ position: "relative" }}>
+            <Pressable
+              onPress={() => setChoicesOpen((current) => (current === "model" ? null : "model"))}
+              disabled={!localHost || models.length === 0}
+              accessibilityRole="button"
+              style={{ paddingHorizontal: 8, height: 24, borderRadius: 6, backgroundColor: theme.colors.surface2, flexDirection: "row", alignItems: "center" }}
+            >
+              <Text style={{ color: localHost && models.length > 0 ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 11 }}>
+                {t("model")}: {modelDef?.label ?? modelId ?? "—"}{localHost && models.length > 0 ? " ▾" : ""}
+              </Text>
+            </Pressable>
+            {choicesOpen === "model" ? renderPopover(models, modelId, (id) => void changeModel(id)) : null}
+          </View>
+          {thinkingOptions.length > 0 ? (
+            <View nativeID="agent-board-picker-thinking" style={{ position: "relative" }}>
+              <Pressable
+                onPress={() => setChoicesOpen((current) => (current === "thinking" ? null : "thinking"))}
+                disabled={!localHost}
+                accessibilityRole="button"
+                style={{ paddingHorizontal: 8, height: 24, borderRadius: 6, backgroundColor: theme.colors.surface2, flexDirection: "row", alignItems: "center" }}
+              >
+                <Text style={{ color: localHost ? theme.colors.foreground : theme.colors.foregroundMuted, fontSize: 11 }}>
+                  {t("thinkingLevel")}: {thinkingOptions.find((option) => option.id === thinkingId)?.label ?? thinkingId ?? "—"}{localHost ? " ▾" : ""}
+                </Text>
+              </Pressable>
+              {choicesOpen === "thinking" ? renderPopover(thinkingOptions, thinkingId, (id) => void changeThinking(id)) : null}
+            </View>
+          ) : null}
+          <View style={{ flexDirection: "row", alignItems: "center", gap: 6 }}>
+            {contextPercent !== null ? (
+              <View style={{ width: 56, height: 3, borderRadius: 2, backgroundColor: theme.colors.border }}>
+                <View style={{ width: `${contextPercent}%`, height: 3, borderRadius: 2, backgroundColor: theme.colors.accent }} />
+              </View>
+            ) : null}
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {t("context")}: {formatTokens(usedTokens)} / {formatTokens(maxTokens)}
+            </Text>
+          </View>
+        </View>
         <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
           <TextInput
             value={draft}
-            onChangeText={setDraft}
+            onChangeText={changeDraft}
             onKeyPress={(event) => {
               // On the web, Enter sends and Shift+Enter breaks the line, as in Paseo's own composer.
               if (Platform.OS !== "web") return;

@@ -154,7 +154,7 @@ function AgentRow(props: {
   );
 }
 
-export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
+export function BoardScreen({ theme, layout, navigation, host }: PluginScreenProps) {
   const { t, locale } = useTranslation(messages);
   const state = useBoardState();
   const seen = useSeenRecords();
@@ -232,6 +232,7 @@ export function BoardScreen({ theme, layout, navigation }: PluginScreenProps) {
       agent={selected.agent}
       hostInk={hostInk(hostColors, selected.serverId, dark)}
       seen={seen.get(selected.key)}
+      localHost={selected.serverId === host.id}
       onOpen={openNative ? () => openNative(selected) : undefined}
       onBack={layout.compact ? () => setSelectedKey(null) : undefined}
     />
