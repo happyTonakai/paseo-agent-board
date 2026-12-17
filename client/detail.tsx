@@ -1,7 +1,7 @@
 import type { PaseoAgent } from "@getpaseo/client";
 import { getPaseoClient, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { Markdown } from "@getpaseo/plugin/client/ui";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -431,6 +431,20 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
     </View>
   );
 
+  // The daemon writes a compaction as a loading marker and then a completed marker. Paseo's own
+  // stream replaces the loading one; show only the completed one, or one compaction reads as two.
+  const supersededCompactions = useMemo(() => {
+    const skip = new Set<number>();
+    let seenLater = false;
+    for (let i = view.entries.length - 1; i >= 0; i -= 1) {
+      const item = view.entries[i]?.item;
+      if (item?.type !== "compaction") continue;
+      if (seenLater && item.status === "loading") skip.add(i);
+      seenLater = true;
+    }
+    return skip;
+  }, [view.entries]);
+
   const tone = toneOf(agent, seen);
   const dotColor =
     tone === "danger" ? theme.colors.statusDanger
@@ -542,7 +556,9 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
       case "compaction":
         return (
           <View key={key} style={{ alignItems: "center" }}>
-            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>{t("compaction")}</Text>
+            <Text style={{ color: theme.colors.foregroundMuted, fontSize: 11 }}>
+              {item.status === "loading" ? t("compacting") : t("compaction")}
+            </Text>
           </View>
         );
       default:
@@ -601,7 +617,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
           ) : view.entries.length === 0 ? (
             <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13 }}>{t("noMessages")}</Text>
           ) : (
-            view.entries.map(renderEntry)
+            view.entries.map((entry, index) => (supersededCompactions.has(index) ? null : renderEntry(entry, index)))
           )}
         </View>
       </ScrollView>
