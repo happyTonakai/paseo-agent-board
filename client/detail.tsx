@@ -4,6 +4,7 @@ import { Markdown } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
+  Keyboard,
   KeyboardAvoidingView,
   Platform,
   Pressable,
@@ -174,6 +175,13 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
   const epochRef = useRef<string | null>(null);
   const scrollRef = useRef<ScrollView | null>(null);
   const atBottomRef = useRef(true);
+  // The KAV's layout frame is relative to the host body, which starts below the host header.
+  // Tell it how far down the window it starts, or the keyboard padding falls short by that much.
+  const kavRef = useRef<View>(null);
+  const [keyboardOffset, setKeyboardOffset] = useState(0);
+  const measureKeyboardOffset = useCallback(() => {
+    kavRef.current?.measureInWindow((_x, y) => setKeyboardOffset(y));
+  }, []);
   const timers = useRef<Array<ReturnType<typeof setTimeout>>>([]);
 
   const changeDraft = useCallback(
@@ -189,6 +197,15 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
   const scrollToEnd = useCallback(() => {
     setTimeout(() => scrollRef.current?.scrollToEnd({ animated: false }), 0);
   }, []);
+
+  // The keyboard shortens the viewport; keep the newest message in view when the composer opens.
+  useEffect(() => {
+    if (Platform.OS === "web") return;
+    const subscription = Keyboard.addListener("keyboardDidShow", () => {
+      if (atBottomRef.current) setTimeout(() => scrollToEnd(), 50);
+    });
+    return () => subscription.remove();
+  }, [scrollToEnd]);
 
   useEffect(() => {
     const list = timers.current;
@@ -594,8 +611,8 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
   };
 
   return (
-    <KeyboardAvoidingView style={{ flex: 1 }} behavior={Platform.OS === "ios" ? "padding" : undefined}>
-    <View style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
+    <KeyboardAvoidingView keyboardVerticalOffset={keyboardOffset} style={{ flex: 1 }} behavior="padding">
+    <View ref={kavRef} onLayout={measureKeyboardOffset} style={{ flex: 1, backgroundColor: theme.colors.surface0 }}>
       <View style={{ paddingHorizontal: 16, paddingTop: 14, paddingBottom: 10, borderBottomWidth: 1, borderBottomColor: theme.colors.border, gap: 6 }}>
         <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
           {onBack ? (
@@ -701,20 +718,46 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
           </View>
         </View>
         <View style={{ flexDirection: "row", alignItems: "flex-end", gap: 8 }}>
-          <TextInput
+          <View style={{ flex: 1 }}>
+            {Platform.OS === "ios" ? (
+              // On iOS the text view reports content size only on layout updates, which typing
+              // does not cause. An invisible copy of the draft measures the wrapped height instead.
+              <Text
+                pointerEvents="none"
+                onLayout={(event) => {
+                  const next = Math.min(INPUT_MAX_HEIGHT, Math.max(INPUT_MIN_HEIGHT, Math.ceil(event.nativeEvent.layout.height)));
+                  setInputHeight((current) => (current === next ? current : next));
+                }}
+                style={{
+                  position: "absolute",
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  opacity: 0,
+                  fontSize: 14,
+                  borderWidth: 1,
+                  borderColor: "transparent",
+                  paddingHorizontal: 10,
+                  paddingVertical: 8,
+                }}
+              >
+                {draft.length > 0 ? draft : " "}
+              </Text>
+            ) : null}
+            <TextInput
             ref={inputRef}
             value={draft}
             onChangeText={changeDraft}
             onContentSizeChange={
-              Platform.OS === "web"
-                ? undefined
-                : (event) => {
+              Platform.OS === "android"
+                ? (event) => {
                     const next = Math.min(
                       INPUT_MAX_HEIGHT,
                       Math.max(INPUT_MIN_HEIGHT, Math.ceil(event.nativeEvent.contentSize.height)),
                     );
                     setInputHeight((current) => (current === next ? current : next));
                   }
+                : undefined
             }
             onKeyPress={(event) => {
               // On the web, Enter sends and Shift+Enter breaks the line, as in Paseo's own composer.
@@ -728,7 +771,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
             placeholderTextColor={theme.colors.foregroundMuted}
             multiline
             style={{
-              flex: 1,
+              width: "100%",
               height: inputHeight,
               minHeight: INPUT_MIN_HEIGHT,
               maxHeight: INPUT_MAX_HEIGHT,
@@ -741,7 +784,8 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
               backgroundColor: theme.colors.surface1,
               fontSize: 14,
             }}
-          />
+            />
+          </View>
           <Pressable
             onPress={() => void send()}
             disabled={sending || draft.trim().length === 0}

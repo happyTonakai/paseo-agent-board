@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Pressable, ScrollView, Text, TextInput, View } from "react-native";
+import { Pressable, ScrollView, Text, TextInput, View, useWindowDimensions } from "react-native";
 import { useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
 import { DetailPane } from "./detail";
 import { hostInk, isDarkSurface, useHostColors } from "./host-colors";
@@ -160,6 +160,8 @@ export function BoardScreen({ theme, layout, navigation, host }: PluginScreenPro
   const seen = useSeenRecords();
   const hostColors = useHostColors();
   const dark = isDarkSurface(theme.colors.surface0);
+  // Hooks must run before the compact early return below.
+  const { width: viewportWidth, height: viewportHeight } = useWindowDimensions();
   const [hostFilter, setHostFilter] = useState<string | null>(null);
   const [windowId, setWindowId] = useState<WindowId>("24h");
   const [query, setQuery] = useState("");
@@ -293,8 +295,19 @@ export function BoardScreen({ theme, layout, navigation, host }: PluginScreenPro
   );
 
   const rendered = GROUPS.some((group) => (grouped.get(group) ?? []).length > 0);
+  // In portrait the message pane needs the room: the list keeps only what it needs for a row.
+  const portrait = viewportHeight >= viewportWidth;
   const list = (
-    <ScrollView style={{ width: "28%", minWidth: 180, maxWidth: 320 }} contentContainerStyle={{ padding: 10, gap: 4 }}>
+    <ScrollView
+      style={
+        layout.compact
+          ? { width: "100%" }
+          : portrait
+            ? { width: "22%", minWidth: 150, maxWidth: 220 }
+            : { width: "28%", minWidth: 180, maxWidth: 320 }
+      }
+      contentContainerStyle={{ padding: 10, gap: 4 }}
+    >
       {!rendered ? (
         <Text style={{ color: theme.colors.foregroundMuted, fontSize: 13, padding: 16 }}>{state.loading ? "…" : t("noAgents")}</Text>
       ) : (
