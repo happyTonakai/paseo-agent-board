@@ -23,3 +23,10 @@ export const agentSetThinkingRpc = defineRpc({
   }),
   output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
 });
+
+/** Stops the agent's running turn. Only this host's own daemon can do it. */
+export const agentCancelRpc = defineRpc({
+  name: "agent-board.agent.cancel",
+  input: z.object({ agentId: z.string().regex(agentIdPattern) }),
+  output: z.object({ ok: z.boolean(), error: z.string().nullable() }),
+});

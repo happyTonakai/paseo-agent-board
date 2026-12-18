@@ -1,5 +1,5 @@
 import type { PluginServerContext } from "@getpaseo/plugin/server";
-import { agentSetModelRpc, agentSetThinkingRpc } from "./shared/agent-rpc";
+import { agentCancelRpc, agentSetModelRpc, agentSetThinkingRpc } from "./shared/agent-rpc";
 import { boardSeenMarkRpc, boardSeenReadRpc } from "./shared/seen-rpc";
 import { clearLocalAttention, connectLocalDaemon, type LocalDaemon } from "./server/host-daemon";
 import { createSeenStore } from "./server/seen-store";
@@ -45,5 +45,6 @@ export default function contribute(server: PluginServerContext) {
       await daemon.setAgentThinkingOption(agentId, thinkingOptionId);
     }),
   );
+  server.handle(agentCancelRpc, ({ agentId }) => withLocalDaemon((daemon) => daemon.cancelAgent(agentId)));
   return () => {};
 }

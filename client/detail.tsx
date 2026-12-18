@@ -1,6 +1,7 @@
+import type { PluginTheme } from "@getpaseo/plugin";
 import type { AgentSnapshotPayload as PaseoAgent } from "@getpaseo/protocol/messages";
 import { getPaseoClient, useTranslation, type PluginScreenProps } from "@getpaseo/plugin/client";
-import { Markdown } from "@getpaseo/plugin/client/ui";
+import { Icon, Markdown, copyText } from "@getpaseo/plugin/client/ui";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -15,7 +16,7 @@ import {
   type NativeScrollEvent,
   type NativeSyntheticEvent,
 } from "react-native";
-import { agentSetModelRpc, agentSetThinkingRpc } from "../shared/agent-rpc";
+import { agentCancelRpc, agentSetModelRpc, agentSetThinkingRpc } from "../shared/agent-rpc";
 import type { SeenRecord } from "../shared/seen-rpc";
 import { pluginClient } from "./client-context";
 import { messages } from "./strings";
@@ -50,6 +51,33 @@ interface ModelChoice {
   label: string;
   thinkingOptions: { id: string; label: string }[];
   contextWindowMaxTokens?: number;
+}
+
+/** Copies an assistant reply; the icon turns into a check for a moment. */
+function CopyButton({ text, colors, label }: { text: string; colors: PluginTheme["colors"]; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  useEffect(
+    () => () => {
+      if (timer.current) clearTimeout(timer.current);
+    },
+    [],
+  );
+  const copy = async () => {
+    try {
+      await copyText(text);
+      setCopied(true);
+      if (timer.current) clearTimeout(timer.current);
+      timer.current = setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // The host may refuse the clipboard; the button just stays quiet.
+    }
+  };
+  return (
+    <Pressable onPress={() => void copy()} hitSlop={8} accessibilityRole="button" accessibilityLabel={label} style={{ alignSelf: "flex-start", paddingVertical: 3, marginTop: 6 }}>
+      <Icon name={copied ? "Check" : "Copy"} size={14} color={copied ? colors.statusSuccess : colors.foregroundMuted} />
+    </Pressable>
+  );
 }
 
 function formatTokens(value: number | null): string {
@@ -169,6 +197,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
   const [models, setModels] = useState<ModelChoice[]>([]);
   const [choicesOpen, setChoicesOpen] = useState<"model" | "thinking" | null>(null);
   const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
   const [sendError, setSendError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<ReadonlySet<number>>(new Set());
   const cursorRef = useRef<TimelineCursor | null>(null);
@@ -414,6 +443,42 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
     if (!result.ok) setSendError(result.error ?? "Could not change the thinking level.");
   };
 
+  const running = agent.status === "running";
+  const stop = useCallback(async () => {
+    if (!localHost || stopping) return;
+    const client = pluginClient();
+    if (!client) return;
+    setStopping(true);
+    setSendError(null);
+    try {
+      const result = await client.rpc(agentCancelRpc, { agentId: agent.id });
+      if (!result.ok) setSendError(result.error ?? t("stopFailed"));
+    } catch (error) {
+      setSendError(errorText(error));
+    } finally {
+      setStopping(false);
+    }
+  }, [agent.id, localHost, stopping, t]);
+
+  // Escape stops the running turn, as in Paseo's own composer; an open picker closes first.
+  useEffect(() => {
+    if (Platform.OS !== "web") return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.isComposing) return;
+      if (choicesOpen) {
+        setChoicesOpen(null);
+        event.preventDefault();
+        return;
+      }
+      if (!running) return;
+      event.preventDefault();
+      event.stopPropagation();
+      void stop();
+    };
+    document.addEventListener("keydown", onKeyDown, true);
+    return () => document.removeEventListener("keydown", onKeyDown, true);
+  }, [running, stop, choicesOpen]);
+
   const onScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
     const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
     atBottomRef.current = contentOffset.y + layoutMeasurement.height >= contentSize.height - 48;
@@ -518,6 +583,7 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
         return (
           <View key={key} style={{ maxWidth: "100%" }}>
             <Markdown>{text}</Markdown>
+            <CopyButton text={text} colors={theme.colors} label={t("copy")} />
           </View>
         );
       }
@@ -760,9 +826,17 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
                 : undefined
             }
             onKeyPress={(event) => {
+              const native = event.nativeEvent as { key?: string; shiftKey?: boolean; isComposing?: boolean };
+              // Escape stops a running turn from a hardware keyboard too.
+              if (native.key === "Escape" && !native.isComposing) {
+                if (running) {
+                  event.preventDefault();
+                  void stop();
+                }
+                return;
+              }
               // On the web, Enter sends and Shift+Enter breaks the line, as in Paseo's own composer.
               if (Platform.OS !== "web") return;
-              const native = event.nativeEvent as { key?: string; shiftKey?: boolean; isComposing?: boolean };
               if (native.isComposing || native.key !== "Enter" || native.shiftKey) return;
               event.preventDefault();
               void send();
@@ -786,23 +860,46 @@ export function DetailPane({ theme, layout, host, agent, hostInk, seen, onBack, 
             }}
             />
           </View>
-          <Pressable
-            onPress={() => void send()}
-            disabled={sending || draft.trim().length === 0}
-            accessibilityRole="button"
-            style={{
-              paddingHorizontal: 14,
-              height: 40,
-              borderRadius: 8,
-              alignItems: "center",
-              justifyContent: "center",
-              backgroundColor: draft.trim().length === 0 ? theme.colors.surface2 : theme.colors.accent,
-            }}
-          >
-            <Text style={{ color: draft.trim().length === 0 ? theme.colors.foregroundMuted : theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
-              {sending ? t("sending") : t("send")}
-            </Text>
-          </Pressable>
+          {running && localHost ? (
+            <Pressable
+              onPress={() => void stop()}
+              disabled={stopping}
+              accessibilityRole="button"
+              accessibilityLabel={t("stop")}
+              style={{
+                width: 40,
+                height: 40,
+                borderRadius: 8,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: theme.colors.statusDanger,
+              }}
+            >
+              {stopping ? (
+                <ActivityIndicator size="small" color={theme.colors.accentForeground} />
+              ) : (
+                <View style={{ width: 12, height: 12, borderRadius: 2, backgroundColor: theme.colors.accentForeground }} />
+              )}
+            </Pressable>
+          ) : (
+            <Pressable
+              onPress={() => void send()}
+              disabled={sending || draft.trim().length === 0}
+              accessibilityRole="button"
+              style={{
+                paddingHorizontal: 14,
+                height: 40,
+                borderRadius: 8,
+                alignItems: "center",
+                justifyContent: "center",
+                backgroundColor: draft.trim().length === 0 ? theme.colors.surface2 : theme.colors.accent,
+              }}
+            >
+              <Text style={{ color: draft.trim().length === 0 ? theme.colors.foregroundMuted : theme.colors.accentForeground, fontSize: 13, fontWeight: "600" }}>
+                {sending ? t("sending") : t("send")}
+              </Text>
+            </Pressable>
+          )}
         </View>
         </View>
       </View>

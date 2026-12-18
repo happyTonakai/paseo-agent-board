@@ -9,6 +9,7 @@ export interface LocalDaemon {
   clearAgentAttention(agentId: string | string[]): Promise<void>;
   setAgentModel(agentId: string, modelId: string): Promise<void>;
   setAgentThinkingOption(agentId: string, thinkingOptionId: string): Promise<unknown>;
+  cancelAgent(agentId: string): Promise<void>;
   close(): Promise<void>;
 }
 
